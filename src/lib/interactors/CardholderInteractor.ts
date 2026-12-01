@@ -14,6 +14,7 @@ import type { OneTimeCardStatus } from "../../domain/repositories/OneTimeCardRep
 import { CardProviderApiError, DuplicateReferenceError, isDefiniteRefusal, providerMessage } from "../../domain/errors/CardProviderErrors.js";
 import type { CardIssuerPort, CardLifecyclePort, CardTransaction, IndividualKyc } from "../../domain/interfaces/CardIssuing.js";
 import { evaluate, type SpendPolicy } from "../services/spendPolicy.js";
+import { INTENT_KEY_PREFIX } from "../services/SpendIntents.js";
 import { capPolicy, type Tier, type TierLimits } from "../services/tiers.js";
 import type { FundingSource } from "../../domain/interfaces/FundingSource.js";
 import { accounts, LedgerError, type Ledger, type LedgerTransaction } from "../services/Ledger.js";
@@ -38,6 +39,8 @@ export interface CardholderContext {
    * provider would call its API here (hence async), keyed by the same index.
    */
   deriveAddress: (index: number) => string | Promise<string>;
+  /** Which rail credits the addresses `deriveAddress` makes: 'circle' when they are Circle wallets. Default 'hd'. */
+  addressRail?: "hd" | "circle";
   tiers: Record<Tier, TierLimits>;
   /** Ledger chain label for real deposits, e.g. "base-sepolia". */
   chain: string;
@@ -77,7 +80,8 @@ export interface SpendView {
   amountCents: number;
   merchant: string;
   mcc: string | null;
-  status: "processing" | "approved" | "declined" | "voided";
+  /** "expired": a spend intent that no authorization used (lib/services/SpendIntents.ts). */
+  status: "processing" | "approved" | "declined" | "voided" | "expired";
   reason: string | null;
   createdAt: string;
 }
@@ -121,6 +125,25 @@ export const midFor = (spendId: string) => `9${(BigInt(`0x${createHash("sha256")
 function requireCents(v: unknown, what: string): number {
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) throw badRequestError(`${what} must be a positive whole number of cents`);
   return v;
+}
+
+/**
+ * `approvalAboveCents`: undefined keeps the current value, null turns approval off, and a whole number of cents >= 0
+ * makes every intent above it wait for the owner's passkey (0: every intent).
+ */
+function parseApprovalAbove(v: unknown): number | null | undefined {
+  if (v === undefined || v === null) return v;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw badRequestError("approvalAboveCents must be null or a whole number of cents, 0 or more");
+  return v;
+}
+
+/** A raise or switch-off of an agent's approval threshold, for the caller to authorize. */
+export interface ApprovalLoosening { cardId: string; agentId: string; agentName: string; fromCents: number; toCents: number | null }
+
+/** True when `next` lets more through without approval than `prev` (raised, or switched off). */
+export function loosensApproval(prev: number | null, next: number | null): boolean {
+  if (prev === null) return false;
+  return next === null || next > prev;
 }
 
 function requireText(v: unknown, what: string, max = 200): string {
@@ -344,7 +367,7 @@ export class CardholderInteractor {
     if (have) return have;
     const idx = await this.d.addresses.nextDerivationIndex();
     const address = (await this.d.deriveAddress(idx)).toLowerCase();
-    await this.d.addresses.assign(address, cardId, idx);
+    await this.d.addresses.assign(address, cardId, idx, this.d.addressRail ?? "hd");
     return address;
   }
 
@@ -535,7 +558,7 @@ export class CardholderInteractor {
 
   // ---------- agents (owner side) ----------
 
-  async createAgent(userId: string, body: { name?: unknown; perTransactionCents?: unknown; dailyCents?: unknown; allowedMccs?: unknown }) {
+  async createAgent(userId: string, body: { name?: unknown; perTransactionCents?: unknown; dailyCents?: unknown; allowedMccs?: unknown; approvalAboveCents?: unknown }) {
     const card = await this.requireCard(userId);
     const name = requireText(body.name, "name", 80);
     const requested: SpendPolicy = {
@@ -544,6 +567,7 @@ export class CardholderInteractor {
     };
     const mccs = parseMccs(body.allowedMccs);
     if (mccs) requested.allowedMccs = mccs;
+    const approvalAboveCents = parseApprovalAbove(body.approvalAboveCents) ?? null;
     checkAgentLimits(requested, card);
     // An agent never gets more room than its owner's card.
     const policy = capPolicy({ perTransactionCents: card.perTxnCents, dailyCents: card.dailyCents, lifetimeFundedCents: 0 }, requested);
@@ -551,10 +575,10 @@ export class CardholderInteractor {
     const token = newToken("ak");
     await this.d.agents.create({
       cardId: card.cardId, agentId, name, tokenHash: hashToken(token),
-      perTxnCents: policy.perTransactionCents, dailyCents: policy.dailyCents, allowedMccs: policy.allowedMccs ?? null,
+      perTxnCents: policy.perTransactionCents, dailyCents: policy.dailyCents, allowedMccs: policy.allowedMccs ?? null, approvalAboveCents,
     });
     this.d.wallets.create(card.cardId, agentId, policy);
-    return { agentId, name, policy, token };
+    return { agentId, name, policy, approvalAboveCents, token };
   }
 
   async fundAgent(userId: string, agentId: string, amountCentsIn: unknown, key?: unknown): Promise<void> {
@@ -595,9 +619,25 @@ export class CardholderInteractor {
     await this.reclaimAgent(userId, agentId);
   }
 
-  async updateAgentLimits(userId: string, agentId: string, body: { perTransactionCents?: unknown; dailyCents?: unknown; allowedMccs?: unknown }) {
+  /**
+   * Loosening the approval threshold (raising it, or switching it off) needs `opts.authorizeLoosen`, which throws unless
+   * the caller may (ApprovalInteractor.authorizeLoosen: the owner's passkey once they have one, else the owner's own
+   * token). Without it, as for a developer key, a loosening is refused; tightening is always allowed.
+   */
+  async updateAgentLimits(
+    userId: string, agentId: string,
+    body: { perTransactionCents?: unknown; dailyCents?: unknown; allowedMccs?: unknown; approvalAboveCents?: unknown },
+    opts: { authorizeLoosen?: (c: ApprovalLoosening) => Promise<void> } = {},
+  ) {
     const card = await this.requireCard(userId);
     const agent = await this.requireAgent(card.cardId, agentId);
+    const nextApproval = parseApprovalAbove(body.approvalAboveCents);
+    const approvalAboveCents = nextApproval === undefined ? agent.approvalAboveCents : nextApproval;
+    const loosening = agent.approvalAboveCents !== null && loosensApproval(agent.approvalAboveCents, approvalAboveCents);
+    if (loosening) {
+      if (!opts.authorizeLoosen) throw forbiddenError("only the owner can raise or switch off an agent's approval threshold");
+      await opts.authorizeLoosen({ cardId: card.cardId, agentId, agentName: agent.name, fromCents: agent.approvalAboveCents!, toCents: approvalAboveCents });
+    }
     const requested: SpendPolicy = {
       perTransactionCents: body.perTransactionCents === undefined ? agent.perTxnCents : requireCents(body.perTransactionCents, "perTransactionCents"),
       dailyCents: body.dailyCents === undefined ? agent.dailyCents : requireCents(body.dailyCents, "dailyCents"),
@@ -606,11 +646,13 @@ export class CardholderInteractor {
     if (mccs) requested.allowedMccs = mccs;
     checkAgentLimits(requested, card);
     const policy = capPolicy({ perTransactionCents: card.perTxnCents, dailyCents: card.dailyCents, lifetimeFundedCents: 0 }, requested);
-    await this.d.agents.updateLimits(card.cardId, agentId, {
-      perTxnCents: policy.perTransactionCents, dailyCents: policy.dailyCents, allowedMccs: policy.allowedMccs ?? null,
-    });
+    // Written only if the threshold is still the one that was checked (and, for a loosening, signed).
+    const written = await this.d.agents.updateLimits(card.cardId, agentId, {
+      perTxnCents: policy.perTransactionCents, dailyCents: policy.dailyCents, allowedMccs: policy.allowedMccs ?? null, approvalAboveCents,
+    }, agent.approvalAboveCents);
+    if (!written) throw conflictError("the agent's approval threshold changed meanwhile; reload and try again");
     this.d.wallets.setPolicy(card.cardId, agentId, policy);
-    return policy;
+    return { ...policy, approvalAboveCents };
   }
 
   private async agentsOf(cardId: string) {
@@ -620,6 +662,7 @@ export class CardholderInteractor {
       name: a.name,
       revoked: a.revokedAt !== null,
       policy: policyOf(a),
+      approvalAboveCents: a.approvalAboveCents,
       balanceCents: await this.d.wallets.balance(cardId, a.agentId),
       spentTodayCents: await this.spentToday(cardId, a.agentId),
       recent: await this.spends(cardId, a.agentId, 10),
@@ -734,6 +777,8 @@ export class CardholderInteractor {
     const key = req.idempotencyKey === undefined || req.idempotencyKey === "" ? newId("auto", 12) : requireText(req.idempotencyKey, "idempotencyKey", 100);
     // Checkout keys are ours (CheckoutInteractor): an agent pre-spending under one could pass it off as the checkout's payment.
     if (key.startsWith(INTERNAL_KEY_PREFIX) && !opts.internal) throw badRequestError(`idempotencyKey must not start with "${INTERNAL_KEY_PREFIX}"`);
+    // Spend intents keep their keys under their own prefix (SpendIntents), so a payment can never answer as an intent.
+    if (key.startsWith(INTENT_KEY_PREFIX)) throw badRequestError(`idempotencyKey must not start with "${INTENT_KEY_PREFIX}"`);
     // A swap charge must live under a swap key, so the right reconcile owns it; and a swap key always has one.
     if (Boolean(opts.charge) !== key.startsWith(SWAP_KEY_PREFIX)) throw badRequestError("a custom charge needs a swap key, and a swap key needs a custom charge");
     const lockKey = `${p.cardId}:${p.agentId}:${key}`;
