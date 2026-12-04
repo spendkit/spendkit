@@ -55,6 +55,6 @@
   },
   "optionalDependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
-    "playwright-core": "1.65.1"
+    "playwright-core": "1.65.2"
   }
 }
